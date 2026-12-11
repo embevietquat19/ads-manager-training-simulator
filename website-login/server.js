@@ -19,6 +19,7 @@ const express = require('express');
 const path = require('path');
 const { db, hasTeacher } = require('./src/db');
 const auth = require('./src/auth');
+const license = require('./src/license');
 
 const app = express();
 app.set('trust proxy', 1); // Hostinger kết thúc TLS ở proxy — cần để nhận diện HTTPS.
@@ -482,7 +483,7 @@ app.post('/api/auth/setup', auth.sameOrigin, (req, res) => {
   }
 });
 
-app.post('/api/auth/login', auth.sameOrigin, (req, res) => {
+app.post('/api/auth/login', auth.sameOrigin, async (req, res) => {
   const ip = req.ip || 'unknown';
   if (loginBlocked(ip))
     return res.status(429).json({
@@ -508,9 +509,28 @@ app.post('/api/auth/login', auth.sameOrigin, (req, res) => {
     });
   }
   clearLoginFails(ip);
+  // License Hub: sau khi mật khẩu đúng, verify entitlement `fbads` theo email
+  // đã map. Chưa map email -> vẫn cho đăng nhập trong giai đoạn migration
+  // (LICENSE_REQUIRE_EMAIL=false), kèm cảnh báo cho giáo viên/admin.
+  // Hub không reachable ở login mới -> fail-closed (503 license_unavailable).
+  const gate = await license.checkLicenseForLogin(user);
+  if (!gate.allowed) {
+    const status = gate.reason === 'license_unavailable' ? 503 : 403;
+    const message =
+      gate.reason === 'license_unavailable'
+        ? 'Không kiểm tra được quyền sử dụng (License Hub tạm lỗi). Thử lại sau.'
+        : gate.reason === 'license_unmapped'
+          ? 'Tài khoản chưa gắn email để kiểm tra quyền sử dụng. Liên hệ giáo viên.'
+          : 'Quyền sử dụng FBADS đã hết hạn, bị khóa hoặc chưa được cấp. Liên hệ giáo viên.';
+    return res.status(status).json({ ok: false, error: gate.reason, message });
+  }
   const sess = auth.createSession(user.id);
   res.cookie('adsim_sid', sess.token, auth.sessionCookieOptions(req));
-  res.json({ ok: true, user: auth.publicUser(user) });
+  res.json({
+    ok: true,
+    user: auth.publicUser(user),
+    ...(gate.warning ? { licenseWarning: gate.warning } : {}),
+  });
 });
 
 app.post('/api/auth/logout', auth.sameOrigin, (req, res) => {
@@ -957,6 +977,10 @@ function studentSummary(u) {
     .get(u.id, u.id, u.id, u.id).t;
   return {
     ...auth.publicUser(u),
+    email: u.email || '',
+    licenseStatus: u.license_status || '',
+    licenseExpiresAt: u.license_expires_at || '',
+    licenseCheckedAt: u.license_checked_at || '',
     casesDone: cases,
     answersViewed: answers,
     draftsCount: drafts,
@@ -972,7 +996,9 @@ app.get('/api/admin/students', auth.requireTeacher, (req, res) => {
   res.json({ ok: true, students: rows.map(studentSummary) });
 });
 
-/** Tạo tài khoản học viên. */
+/** Tạo tài khoản học viên. Email là tùy chọn (để map với License Hub):
+ *  có email -> gắn map email <-> username; không có email -> tạo như cũ
+ *  kèm cảnh báo `email_missing` để giáo viên bổ sung trong giai đoạn migration. */
 app.post('/api/admin/students', auth.requireTeacher, auth.sameOrigin, (req, res) => {
   const username = String(req.body.username || '').trim();
   const displayName = String(req.body.displayName || '').trim();
@@ -991,15 +1017,35 @@ app.post('/api/admin/students', auth.requireTeacher, auth.sameOrigin, (req, res)
       error: 'bad_password',
       message: 'Mật khẩu ít nhất 6 ký tự.',
     });
+  const email = license.normalizeEmail(req.body.email);
+  if (email) {
+    if (!license.validEmail(email))
+      return res.status(400).json({
+        ok: false,
+        error: 'bad_email',
+        message: 'Email không hợp lệ.',
+      });
+    const clash = auth.findUserByEmail(email);
+    if (clash)
+      return res.status(400).json({
+        ok: false,
+        error: 'email_taken',
+        message: 'Email này đã gắn với tài khoản khác.',
+      });
+  }
   try {
     const info = db
       .prepare(
-        'INSERT INTO users (username, display_name, password_hash, role) VALUES (?, ?, ?, ?)'
+        'INSERT INTO users (username, display_name, password_hash, role, email) VALUES (?, ?, ?, ?, ?)'
       )
-      .run(username, displayName, auth.hashPassword(password), 'student');
+      .run(username, displayName, auth.hashPassword(password), 'student', email);
     res.status(201).json({
       ok: true,
-      student: auth.publicUser(auth.findUserById(Number(info.lastInsertRowid))),
+      student: {
+        ...auth.publicUser(auth.findUserById(Number(info.lastInsertRowid))),
+        email,
+      },
+      ...(email ? {} : { licenseWarning: 'email_missing' }),
     });
   } catch (e) {
     res.status(400).json({ ok: false, error: 'username_taken', message: 'Tên đăng nhập đã tồn tại.' });

@@ -131,6 +131,25 @@ CREATE INDEX IF NOT EXISTS idx_drafts_user ON draft_campaigns(user_id);
 CREATE INDEX IF NOT EXISTS idx_case_user ON case_progress(user_id);
 `);
 
+// --- Migration cộng thêm cho License Hub (ke-hoach-tich-hop-license-hub.md
+// mục 7.2): map email <-> username FBADS và lưu kết quả verify license.
+// Chỉ thêm cột/bảng mới — không sửa/xoá dữ liệu cũ, DB cũ vẫn chạy được.
+function addUserColumn(name, ddl) {
+  const cols = db.prepare('PRAGMA table_info(users)').all();
+  if (!cols.some((c) => c.name === name)) {
+    db.exec(`ALTER TABLE users ADD COLUMN ${name} ${ddl}`);
+  }
+}
+addUserColumn('email', "TEXT NOT NULL DEFAULT ''");
+addUserColumn('license_checked_at', "TEXT NOT NULL DEFAULT ''");
+addUserColumn('license_expires_at', "TEXT NOT NULL DEFAULT ''");
+addUserColumn('license_status', "TEXT NOT NULL DEFAULT ''");
+// 1 email chỉ map 1 tài khoản (email trống không tính — tài khoản cũ chưa map).
+db.exec(
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email
+     ON users(email) WHERE email <> ''`
+);
+
 function getMeta(k) {
   const row = db.prepare('SELECT v FROM meta WHERE k = ?').get(k);
   return row ? row.v : null;

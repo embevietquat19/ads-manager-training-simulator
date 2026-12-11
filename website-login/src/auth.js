@@ -11,6 +11,7 @@
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const { db } = require('./db');
+const license = require('./license');
 
 const SESSION_TTL_DAYS = Number(process.env.SESSION_TTL_DAYS || 30);
 const BCRYPT_ROUNDS = 10;
@@ -45,6 +46,11 @@ function findUserByUsername(username) {
 }
 function findUserById(id) {
   return db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+}
+function findUserByEmail(email) {
+  const em = license.normalizeEmail(email);
+  if (!em) return undefined;
+  return db.prepare('SELECT * FROM users WHERE email = ?').get(em);
 }
 
 function createSession(userId) {
@@ -111,19 +117,74 @@ function sessionCookieOptions(req) {
 }
 
 function requireAuth(req, res, next) {
-  const user = userFromRequest(req);
-  if (!user) return res.status(401).json({ ok: false, error: 'unauthorized' });
-  req.user = user;
-  next();
+  userFromRequestAsync(req)
+    .then((out) => {
+      if (!out) return res.status(401).json({ ok: false, error: 'unauthorized' });
+      if (out.licenseError) {
+        return res.status(401).json({
+          ok: false,
+          error: out.licenseError,
+          message:
+            out.licenseError === 'license_unavailable'
+              ? 'Không kiểm tra được quyền sử dụng (License Hub tạm lỗi). Thử lại sau.'
+              : 'Quyền sử dụng FBADS đã hết hạn hoặc bị khóa. Liên hệ giáo viên.',
+        });
+      }
+      req.user = out.user;
+      if (out.licenseWarning) req.licenseWarning = out.licenseWarning;
+      next();
+    })
+    .catch(next);
 }
 
 function requireTeacher(req, res, next) {
+  userFromRequestAsync(req)
+    .then((out) => {
+      if (!out) return res.status(401).json({ ok: false, error: 'unauthorized' });
+      if (out.licenseError) {
+        return res.status(401).json({
+          ok: false,
+          error: out.licenseError,
+          message:
+            out.licenseError === 'license_unavailable'
+              ? 'Không kiểm tra được quyền sử dụng (License Hub tạm lỗi). Thử lại sau.'
+              : 'Quyền sử dụng FBADS đã hết hạn hoặc bị khóa. Liên hệ giáo viên.',
+        });
+      }
+      if (out.user.role !== 'teacher')
+        return res.status(403).json({ ok: false, error: 'forbidden' });
+      req.user = out.user;
+      if (out.licenseWarning) req.licenseWarning = out.licenseWarning;
+      next();
+    })
+    .catch(next);
+}
+
+/**
+ * Đọc phiên từ cookie + recheck license khi đến hạn (async).
+ * Trả về:
+ *  - null: không có phiên / phiên hết hạn / tài khoản bị vô hiệu.
+ *  - { user, licenseWarning? }: phiên hợp lệ.
+ *  - { licenseError }: license hết hạn/bị khóa (hoặc hết grace khi hub lỗi)
+ *    — caller hủy session và trả 401 với mã lỗi đó.
+ * Trang HTML tĩnh (/login, /app, /admin) vẫn dùng userFromRequest() đồng bộ
+ * (không recheck); mọi API qua requireAuth/requireTeacher đều được recheck.
+ */
+async function userFromRequestAsync(req) {
+  const token = req.cookies && req.cookies.adsim_sid;
+  if (!token) return null;
   const user = userFromRequest(req);
-  if (!user) return res.status(401).json({ ok: false, error: 'unauthorized' });
-  if (user.role !== 'teacher')
-    return res.status(403).json({ ok: false, error: 'forbidden' });
-  req.user = user;
-  next();
+  if (!user) return null;
+  const full = findUserById(user.id);
+  if (!full) return null;
+  const check = await license.recheckLicenseForSession(full);
+  if (!check.allowed) {
+    destroySession(token);
+    return { licenseError: check.error };
+  }
+  const out = { user };
+  if (check.warning) out.licenseWarning = check.warning;
+  return out;
 }
 
 /** Chặn CSRF cơ bản cho các yêu cầu thay đổi dữ liệu: Origin (nếu có) phải cùng host. */
@@ -145,10 +206,12 @@ module.exports = {
   publicUser,
   findUserByUsername,
   findUserById,
+  findUserByEmail,
   createSession,
   destroySession,
   destroyAllSessions,
   userFromRequest,
+  userFromRequestAsync,
   sessionCookieOptions,
   requireAuth,
   requireTeacher,
