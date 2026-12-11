@@ -85,6 +85,7 @@
       <div><label for="newUser">Tên đăng nhập</label><input id="newUser" required placeholder="vd: hv01" autocomplete="off"></div>
       <div><label for="newName">Tên hiển thị</label><input id="newName" required placeholder="vd: Nguyễn Văn A" autocomplete="off"></div>
       <div><label for="newPass">Mật khẩu (≥ 6 ký tự)</label><input id="newPass" type="password" required minlength="6" autocomplete="new-password"></div>
+      <div><label for="newEmail">Email (tùy chọn — để gắn License Hub)</label><input id="newEmail" type="email" placeholder="vd: hv01@example.com" autocomplete="off"></div>
       <button class="btn primary" type="submit">Tạo tài khoản</button>
     </form>
     <div class="err" id="createErr"></div>
@@ -325,12 +326,15 @@
       body: JSON.stringify({
         username: $('newUser').value.trim(),
         displayName: $('newName').value.trim(),
-        password: $('newPass').value
+        password: $('newPass').value,
+        email: $('newEmail').value.trim()
       })
     }).then(function(x){
       if (x.j.ok) {
-        showOk(okEl, 'Đã tạo tài khoản ' + x.j.student.username + ' — mật khẩu như đã nhập. Gửi tài khoản này cho học viên.');
-        $('newUser').value = ''; $('newName').value = ''; $('newPass').value = '';
+        var msg = 'Đã tạo tài khoản ' + x.j.student.username + ' — mật khẩu như đã nhập. Gửi tài khoản này cho học viên.';
+        if (x.j.licenseWarning === 'email_missing') msg += ' Lưu ý: chưa gắn email nên tài khoản chưa kiểm tra được License Hub — bổ sung email trước khi bật kiểm tra license.';
+        showOk(okEl, msg);
+        $('newUser').value = ''; $('newName').value = ''; $('newPass').value = ''; $('newEmail').value = '';
         loadOverview();
       } else {
         errEl.textContent = x.j.message || 'Không tạo được tài khoản (tên đăng nhập có thể đã tồn tại).';

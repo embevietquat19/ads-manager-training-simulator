@@ -10,6 +10,64 @@
 
 ---
 
+## v2.0.8 — chưa deploy (tích hợp License Hub — client FBADS)
+
+- **Phạm vi:** chỉ thêm kiểm tra quyền (entitlement) với License Hub vào luồng
+  đăng nhập/phiên hiện có; không đổi cách đăng nhập bằng username, không đổi
+  mật khẩu/bài làm/dữ liệu học tập, không sửa DMOS/appos.
+- **Mới — `website-login/src/license.js`:** verify server-to-server
+  `POST {LICENSE_HUB_URL}/api/entitlements/verify` với product `fbads`,
+  `Authorization: Bearer <LICENSE_CLIENT_SECRET>`, timeout 3 giây, retry tối
+  đa 1 lần khi lỗi mạng/timeout/5xx. `verifyEntitlementByEmail(email,
+  deviceId?)` và `verifyEntitlementByUsername(username)` (tra map
+  username → email trong DB local trước). Không gọi hub từ browser, không
+  log secret hay email đầy đủ.
+- **Mới — cột cộng thêm ở bảng `users` (`src/db.js`, migration additive):**
+  `email`, `license_checked_at`, `license_expires_at`, `license_status` +
+  unique index `idx_users_email` trên email khác rỗng (1 email chỉ map 1
+  tài khoản). Tài khoản cũ chưa có email vẫn chạy như trước.
+- **Đăng nhập (`POST /api/auth/login`):** sau khi mật khẩu bcrypt đúng, nếu
+  `LICENSE_ENFORCE=true` thì verify hub theo email đã map. Hết hạn/bị khóa/
+  không có quyền → chặn 403 (`license_expired` / `license_revoked` /
+  `license_no_entitlement` / `license_device_limit`); hub không reachable ở
+  login mới → fail-closed 503 `license_unavailable`; chưa map email → ghi
+  log `license_unmapped`, vẫn cho đăng nhập trong migration
+  (`LICENSE_REQUIRE_EMAIL=false`) kèm `licenseWarning: 'license_unmapped'`
+  (bật `LICENSE_REQUIRE_EMAIL=true` thì chặn 403 `license_unmapped`).
+  Khi `LICENSE_ENFORCE=false` (mặc định): không gọi hub, chạy như cũ.
+  Lần check hợp lệ còn trong chu kỳ recheck (24h) được dùng lại, không gọi
+  hub mỗi lần đăng nhập.
+- **Recheck phiên (`userFromRequestAsync`, dùng trong `requireAuth` /
+  `requireTeacher`):** quá `LICENSE_RECHECK_HOURS` (mặc định 24h) thì
+  recheck ngầm; hết hạn/bị khóa → hủy session, trả 401 `license_expired`;
+  hub lỗi mạng nhưng còn trong grace 72h kể từ lần check thành công cuối →
+  cho tiếp tục, ghi log; quá grace → 401 `license_unavailable`. Trang HTML
+  tĩnh (`/login`, `/app`, `/admin`) vẫn dùng check đồng bộ cũ (không recheck).
+- **Tạo học viên (`POST /api/admin/students`):** nhận thêm `email` tùy chọn
+  (chuẩn hoá lowercase, kiểm tra định dạng, 1 email chỉ gắn 1 tài khoản —
+  trùng thì 400 `email_taken`, sai định dạng thì 400 `bad_email`); không có
+  email → tạo như cũ kèm `licenseWarning: 'email_missing'`. Form tạo học
+  viên trong `admin.html` có thêm ô email tùy chọn + cảnh báo khi thiếu.
+  Danh sách học viên (`GET /api/admin/students`) trả thêm `email`,
+  `licenseStatus`, `licenseExpiresAt`, `licenseCheckedAt`.
+- **Cấu hình mới (xem `.env.example`):** `LICENSE_HUB_URL`,
+  `LICENSE_PRODUCT=fbads`, `LICENSE_CLIENT_ID`, `LICENSE_CLIENT_SECRET`,
+  `LICENSE_VERIFY_TIMEOUT_MS=3000`, `LICENSE_RECHECK_HOURS=24`,
+  `LICENSE_GRACE_HOURS=72`, `LICENSE_ENFORCE` (mặc định false),
+  `LICENSE_REQUIRE_EMAIL` (mặc định false trong migration).
+- **Kiểm thử:** `website-login/test/license.test.js` (`npm test`, Node
+  `--test`): unit cho `license.js` với mock hub + integration với server
+  thật (hub mock): login hợp lệ, chưa map email, hết hạn/bị khóa, hub sập
+  (fail-closed login mới), recheck hết hạn → 401, grace khi hub sập, tạo
+  học viên có/không có email, `LICENSE_ENFORCE=false` chạy như cũ.
+  Chưa kiểm chứng với hub thật (endpoint `/api/entitlements/verify` thuộc
+  giai đoạn Hub, chưa triển khai xong) — cần kiểm thử staging với hub thật
+  trước khi bật `LICENSE_ENFORCE=true` trên production.
+- **Rollback:** đặt `LICENSE_ENFORCE=false` (hoặc gỡ các biến LICENSE_*) là
+  chạy lại như cũ; DB mới vẫn tương thích code cũ (chỉ thêm cột/index).
+
+---
+
 ## v2.0.7 — 19/11/2026 (đã deploy 22:12)
 
 - **Bản sửa bổ sung (chưa deploy — gộp vào v2.0.7):** topbar gọn lại (logo “Ads Manager” không cắt, hint Opportunity score chỉ còn trong tooltip, nút Discard Drafts / Review and publish 1 dòng, hint thành tooltip, tooltip không đè nút khác; nút Columns hết wrap “Columns: / Performance”); panel thông báo/changelog hẹp còn 360px, mặc định đóng (chỉ mở khi bấm chuông), tự đóng khi mở modal/chuyển trang/bấm ra ngoài, modal luôn nằm trên panel (backdrop z-index 200); sửa lỗi modal Audiences (nguyên nhân: backdrop z-index 90 thấp hơn trang Audiences z-index 105 nên hộp thoại bị trang che — chỉ hiện khi quay về Campaigns); Audiences sát bản gốc hơn (đủ nguồn Customer list, Website, App activity, Video, Lead form, Instagram, Facebook Page; các bước chọn nguồn → tải file/map cột → đặt tên; Lookalike chọn nguồn → vị trí → kéo 1–10%); bước Ad set thêm “Xem trước theo vị trí” (bấm Xem ở từng placement hoặc chọn trong dropdown, preview đúng định dạng Feed/Stories-Reels 9:16/Marketplace/cột phải…, lấy nội dung từ nháp bước Ad); rút ngắn toàn bộ thông báo/changelog còn 1–2 dòng mỗi mục, placeholder tạo thông báo mới mặc định ngắn (giới hạn 500 ký tự).
